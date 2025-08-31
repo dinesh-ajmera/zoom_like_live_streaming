@@ -1,0 +1,146 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Simple Meet</title>
+  <style>
+    body { font-family: Arial, sans-serif; background:#0f1724; color:#e6eef8; }
+    #videos { display:flex; flex-wrap:wrap; gap:8px; padding:12px; }
+    video { width:320px; height:240px; background:#000; border-radius:8px; object-fit:cover; }
+    #controls { padding:12px; }
+    input, button { padding:8px; margin-right:6px; }
+  </style>
+</head>
+<body>
+  <div id="controls">
+    <input id="roomId" placeholder="Enter room id (e.g. demo)" />
+    <button id="join">Join Room</button>
+    <button id="toggleVideo">Toggle Video</button>
+    <button id="toggleAudio">Toggle Audio</button>
+  </div>
+
+  <div id="videos">
+    <video id="localVideo" autoplay muted playsinline></video>
+  </div>
+
+  <script src="/socket.io/socket.io.js"></script>
+  <script>
+    const socket = io();
+    const localVideo = document.getElementById('localVideo');
+    const videosEl = document.getElementById('videos');
+    let localStream;
+    const peers = {}; // map peerId -> RTCPeerConnection
+
+    // small STUN list for demo; replace/add TURN for prod
+    const rtcConfig = { iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] };
+
+    async function startLocal() {
+      localStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+      localVideo.srcObject = localStream;
+    }
+
+    async function joinRoom(roomId) {
+      await startLocal();
+      socket.emit('join-room', roomId);
+
+      socket.on('user-joined', async (peerId) => {
+        // we're existing user; peerId is new user — create offer
+        const pc = createPeerConnection(peerId);
+        addLocalTracks(pc);
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+        socket.emit('signal', { to: peerId, data: { type: 'offer', sdp: pc.localDescription } });
+      });
+
+      socket.on('signal', async ({ from, data }) => {
+        let pc = peers[from];
+        if (!pc) {
+          pc = createPeerConnection(from);
+          addLocalTracks(pc);
+        }
+
+        if (data.type === 'offer') {
+          await pc.setRemoteDescription(new RTCSessionDescription(data.sdp));
+          const answer = await pc.createAnswer();
+          await pc.setLocalDescription(answer);
+          socket.emit('signal', { to: from, data: { type: 'answer', sdp: pc.localDescription } });
+        } else if (data.type === 'answer') {
+          await pc.setRemoteDescription(new RTCSessionDescription(data.sdp));
+        } else if (data.candidate) {
+          try {
+            await pc.addIceCandidate(new RTCIceCandidate(data.candidate));
+          } catch (err) {
+            console.warn('Error adding candidate', err);
+          }
+        }
+      });
+
+      socket.on('user-left', id => {
+        closePeer(id);
+      });
+    }
+
+    function createPeerConnection(peerId) {
+      const pc = new RTCPeerConnection(rtcConfig);
+      peers[peerId] = pc;
+
+      pc.onicecandidate = (ev) => {
+        if (ev.candidate) {
+          socket.emit('signal', { to: peerId, data: { candidate: ev.candidate } });
+        }
+      };
+
+      pc.ontrack = (ev) => {
+        // attach remote stream to a video element
+        let v = document.getElementById('video-' + peerId);
+        if (!v) {
+          v = document.createElement('video');
+          v.id = 'video-' + peerId;
+          v.autoplay = true;
+          v.playsInline = true;
+          videosEl.appendChild(v);
+        }
+        v.srcObject = ev.streams[0];
+      };
+
+      pc.onconnectionstatechange = () => {
+        if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+          closePeer(peerId);
+        }
+      };
+
+      return pc;
+    }
+
+    function addLocalTracks(pc) {
+      localStream.getTracks().forEach(t => pc.addTrack(t, localStream));
+    }
+
+    function closePeer(peerId) {
+      const pc = peers[peerId];
+      if (pc) {
+        pc.close();
+        delete peers[peerId];
+      }
+      const el = document.getElementById('video-' + peerId);
+      if (el) el.remove();
+    }
+
+    document.getElementById('join').onclick = () => {
+      const room = document.getElementById('roomId').value.trim() || 'demo';
+      joinRoom(room);
+    };
+
+    document.getElementById('toggleVideo').onclick = () => {
+      if (!localStream) return;
+      const v = localStream.getVideoTracks()[0];
+      if (v) v.enabled = !v.enabled;
+    };
+    document.getElementById('toggleAudio').onclick = () => {
+      if (!localStream) return;
+      const a = localStream.getAudioTracks()[0];
+      if (a) a.enabled = !a.enabled;
+    };
+  </script>
+</body>
+</html>
